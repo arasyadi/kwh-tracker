@@ -52,6 +52,40 @@ function formatDateShort(dateStr) {
   });
 }
 
+// Estimasi angka meteran pada tanggal tertentu, berdasarkan dua pembacaan
+// asli terdekat (interpolasi linear). Jika tanggal tepat sama dengan salah
+// satu pembacaan, nilai aslinya dipakai langsung (bukan estimasi).
+function estimateReadingAt(sortedReadings, dateStr) {
+  if (!sortedReadings.length) return null;
+  const t = new Date(dateStr).getTime();
+  const first = sortedReadings[0];
+  const last  = sortedReadings[sortedReadings.length - 1];
+  const tFirst = new Date(first.date).getTime();
+  const tLast  = new Date(last.date).getTime();
+
+  if (t <= tFirst) {
+    return { kwh: first.kwh, exact: t === tFirst, outOfRange: t < tFirst, anchor: first };
+  }
+  if (t >= tLast) {
+    return { kwh: last.kwh, exact: t === tLast, outOfRange: t > tLast, anchor: last };
+  }
+  for (let i = 0; i < sortedReadings.length - 1; i++) {
+    const a = sortedReadings[i], b = sortedReadings[i + 1];
+    const ta = new Date(a.date).getTime(), tb = new Date(b.date).getTime();
+    if (t === ta) return { kwh: a.kwh, exact: true, outOfRange: false, anchor: a };
+    if (t === tb) return { kwh: b.kwh, exact: true, outOfRange: false, anchor: b };
+    if (t > ta && t < tb) {
+      const frac = (t - ta) / (tb - ta);
+      return {
+        kwh: a.kwh + frac * (b.kwh - a.kwh),
+        exact: false, outOfRange: false,
+        between: [a, b],
+      };
+    }
+  }
+  return null;
+}
+
 // ─── SparkBar ─────────────────────────────────────────────────────────────────
 
 function SparkBar({ data, max }) {
@@ -127,6 +161,8 @@ export default function App() {
   const [activeTab, setActiveTab]           = useState("input");
   const [deleteConfirm, setDeleteConfirm]   = useState(null);
   const [showSettings, setShowSettings]     = useState(false);
+  const [rangeFrom, setRangeFrom]           = useState("");
+  const [rangeTo, setRangeTo]               = useState("");
 
   const price    = tariffMode === "CUSTOM" ? (customPrice || 0)    : TARIFF_GROUPS[plnTariff].price;
   const abodemen = tariffMode === "CUSTOM" ? (customAbodemen || 0) : ABODEMEN[plnTariff];
@@ -198,6 +234,28 @@ export default function App() {
   const avgCost  = usages.length ? usages.reduce((s, u) => s + u.cost, 0) / usages.length : 0;
   const sparkData = usages.map(u => u.kwh_used);
   const sparkMax  = sparkData.length ? Math.max(...sparkData) : 1;
+
+  // Tagihan riil antara dua tanggal pilihan, berbasis data pencatatan asli
+  // (bukan rata-rata). Jika tanggal yang dipilih tidak persis cocok dengan
+  // tanggal pencatatan, nilainya diinterpolasi dari dua pembacaan terdekat.
+  const rangeResult = useMemo(() => {
+    if (!rangeFrom || !rangeTo || sorted.length < 2) return null;
+    const tFrom = new Date(rangeFrom).getTime();
+    const tTo   = new Date(rangeTo).getTime();
+    if (isNaN(tFrom) || isNaN(tTo)) return null;
+    if (tTo <= tFrom) return { error: "Tanggal akhir harus setelah tanggal awal." };
+
+    const start = estimateReadingAt(sorted, rangeFrom);
+    const end   = estimateReadingAt(sorted, rangeTo);
+    if (!start || !end) return null;
+
+    const kwhUsed = end.kwh - start.kwh;
+    const days    = (tTo - tFrom) / 86400000;
+    const cost    = kwhUsed * price + abodemen * (days / 30);
+
+    return { start, end, kwhUsed, days, cost };
+  }, [rangeFrom, rangeTo, sorted, price, abodemen]);
+
 
   // ── Handlers ──────────────────────────────────────────────────────────────
   async function handleAdd() {
@@ -586,6 +644,100 @@ export default function App() {
         {/* ── TAB: BILL ───────────────────────────────────────────────── */}
         {activeTab === "bill" && (
           <div>
+            {/* Cek tagihan riil antar dua tanggal */}
+            <div style={{ ...card, padding: 16, marginBottom: 12 }}>
+              <div style={{ fontSize: 11, color: "#4a7a96", letterSpacing: "0.08em", marginBottom: 4 }}>
+                CEK TAGIHAN RIIL ANTAR TANGGAL
+              </div>
+              <div style={{ fontSize: 11, color: "#3a6070", marginBottom: 14, lineHeight: 1.5 }}>
+                Pilih dua tanggal bebas — dihitung dari pencatatan kWh asli, bukan rata-rata.
+              </div>
+
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, marginBottom: 12 }}>
+                <div>
+                  <label style={{ fontSize: 10, color: "#4a7a96", display: "block", marginBottom: 5 }}>DARI TANGGAL</label>
+                  <input type="date" value={rangeFrom} max={today}
+                    onChange={e => setRangeFrom(e.target.value)} style={inputStyle}/>
+                </div>
+                <div>
+                  <label style={{ fontSize: 10, color: "#4a7a96", display: "block", marginBottom: 5 }}>SAMPAI TANGGAL</label>
+                  <input type="date" value={rangeTo} max={today}
+                    onChange={e => setRangeTo(e.target.value)} style={inputStyle}/>
+                </div>
+              </div>
+
+              {sorted.length < 2 && (
+                <div style={{ fontSize: 12, color: "#3a6070" }}>Perlu minimal 2 data pencatatan untuk menghitung tagihan riil.</div>
+              )}
+
+              {rangeResult?.error && (
+                <div style={{ background: "rgba(255,80,80,.1)", border: "1px solid rgba(255,80,80,.3)", borderRadius: 10, padding: "10px 14px", fontSize: 12, color: "#ff8080" }}>
+                  ⚠ {rangeResult.error}
+                </div>
+              )}
+
+              {rangeResult && !rangeResult.error && (
+                <div>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-end", marginBottom: 12 }}>
+                    <div>
+                      <div style={{ fontSize: 10, color: "#3a6070", marginBottom: 2 }}>PEMAKAIAN RIIL</div>
+                      <div style={{ fontFamily: "'Syne',sans-serif", fontWeight: 800, fontSize: 26, color: "#00d4aa", lineHeight: 1 }}>
+                        {rangeResult.kwhUsed.toFixed(1)}
+                        <span style={{ fontSize: 13, fontWeight: 400, color: "#4a7a96", marginLeft: 3 }}>kWh</span>
+                      </div>
+                      <div style={{ fontSize: 11, color: "#3a6070", marginTop: 3 }}>{rangeResult.days.toFixed(0)} hari</div>
+                    </div>
+                    <div style={{ textAlign: "right" }}>
+                      <div style={{ fontSize: 10, color: "#3a6070", marginBottom: 2 }}>ESTIMASI TAGIHAN</div>
+                      <div style={{ fontFamily: "'Syne',sans-serif", fontWeight: 800, fontSize: 22, color: "#f59e0b", lineHeight: 1 }}>
+                        {formatRpFull(rangeResult.cost)}
+                      </div>
+                      {abodemen > 0 && (
+                        <div style={{ fontSize: 10, color: "#3a6070", marginTop: 2 }}>
+                          termasuk {formatRp(abodemen * (rangeResult.days / 30))} biaya tetap (prorata)
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Detail angka meteran awal & akhir */}
+                  <div style={{ background: "#081525", borderRadius: 10, padding: "10px 14px", border: "1px solid #1a3050", fontSize: 12, lineHeight: 1.7 }}>
+                    <div>
+                      <span style={{ color: "#4a7a96" }}>Meteran {formatDate(rangeFrom)}: </span>
+                      <span style={{ color: "#e8f4ff", fontWeight: 700 }}>{rangeResult.start.kwh.toFixed(rangeResult.start.exact ? 0 : 1)} kWh</span>
+                      {!rangeResult.start.exact && !rangeResult.start.outOfRange && (
+                        <span style={{ color: "#3a6070" }}> (interpolasi)</span>
+                      )}
+                      {rangeResult.start.outOfRange && (
+                        <span style={{ color: "#f59e0b" }}> (di luar data, pakai pembacaan terdekat)</span>
+                      )}
+                    </div>
+                    <div>
+                      <span style={{ color: "#4a7a96" }}>Meteran {formatDate(rangeTo)}: </span>
+                      <span style={{ color: "#e8f4ff", fontWeight: 700 }}>{rangeResult.end.kwh.toFixed(rangeResult.end.exact ? 0 : 1)} kWh</span>
+                      {!rangeResult.end.exact && !rangeResult.end.outOfRange && (
+                        <span style={{ color: "#3a6070" }}> (interpolasi)</span>
+                      )}
+                      {rangeResult.end.outOfRange && (
+                        <span style={{ color: "#f59e0b" }}> (di luar data, pakai pembacaan terdekat)</span>
+                      )}
+                    </div>
+                  </div>
+
+                  {(rangeResult.start.outOfRange || rangeResult.end.outOfRange) && (
+                    <div style={{ fontSize: 11, color: "#3a6070", marginTop: 8, lineHeight: 1.5 }}>
+                      ⓘ Tanggal yang dipilih ada di luar rentang data tersimpan ({formatDate(sorted[0].date)} – {formatDate(sorted[sorted.length-1].date)}), jadi nilainya disamakan dengan pembacaan terdekat — bukan estimasi pemakaian sesungguhnya.
+                    </div>
+                  )}
+                  {!rangeResult.start.exact && !rangeResult.start.outOfRange && (
+                    <div style={{ fontSize: 11, color: "#3a6070", marginTop: 8, lineHeight: 1.5 }}>
+                      ⓘ Angka meteran diinterpolasi secara linear dari dua pembacaan asli terdekat (asumsi pemakaian rata di antaranya), karena tidak ada pencatatan tepat pada tanggal tersebut.
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
             {/* Estimasi ringkas */}
             {usages.length > 0 && (
               <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 8, marginBottom: 12 }}>
@@ -602,6 +754,7 @@ export default function App() {
                 ))}
               </div>
             )}
+
 
             <div style={{ ...card, overflow: "hidden" }}>
               <div style={{ padding: "12px 16px", fontSize: 11, color: "#4a7a96", letterSpacing: "0.08em", borderBottom: "1px solid #1a3050" }}>
